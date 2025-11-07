@@ -102,7 +102,8 @@ pkginclude_HEADERS = \
   PHG4TpcGeomv1.h \
   PHG4TpcGeomContainer.h \
   PHG4ZDCDefs.h \
-  PHG4ZDCSubsystem.h
+  PHG4ZDCSubsystem.h \
+  PHG4GetWorldGeometry.h
 
 ROOTDICTS = \
   PHG4BlockCellGeom_Dict.cc \
@@ -255,7 +256,8 @@ libg4detectors_la_SOURCES = \
   PHG4ZDCDetector.cc \
   PHG4ZDCDisplayAction.cc \
   PHG4ZDCSteppingAction.cc \
-  PHG4ZDCSubsystem.cc
+  PHG4ZDCSubsystem.cc \
+  PHG4GetWorldGeometry.cc
 
 bin_SCRIPTS = \
   CreateG4Subsystem.pl
