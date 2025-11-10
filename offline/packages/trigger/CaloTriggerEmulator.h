@@ -12,6 +12,7 @@
 // Forward declarations
 class CDBHistos;
 class CDBTTree;
+class TriggerTile;
 class TriggerPrimitiveContainer;
 class LL1Out;
 class Event;
@@ -38,7 +39,7 @@ class CaloTriggerEmulator : public SubsysReco
   //! event processing method
   int process_event(PHCompositeNode *) override;
   int process_sim();
-  int process_offline();
+  int process_offline(PHCompositeNode *);
 
   //! end of run method
   int End(PHCompositeNode *) override;
@@ -53,7 +54,7 @@ class CaloTriggerEmulator : public SubsysReco
   void CreateNodes(PHCompositeNode *);
 
   //! MakePrimitives
-  int process_waveforms();
+  int process_waveforms(PHCompositeNode *);
 
   //! MakeTriggerOutput
   int process_primitives();
@@ -120,6 +121,8 @@ class CaloTriggerEmulator : public SubsysReco
   bool CheckFiberMasks(TriggerDefs::TriggerPrimKey key);
   void LoadFiberMasks();
   void SetIsData(bool isd) { m_isdata = isd; }
+  void SetUseOffline(bool isoff) { m_useoffline = isoff; }
+  void SetUseHotMap(bool usehot) { m_use_hotMap = usehot; }
   bool CheckChannelMasks(TriggerDefs::TriggerSumKey key);
 
   void identify();
@@ -135,7 +138,6 @@ class CaloTriggerEmulator : public SubsysReco
   std::string m_hcalin_lutname;
   std::string m_hcalout_lutname;
 
-  //! Trigger Type
   std::string m_trigger{"NONE"};
 
   TriggerDefs::TriggerId m_triggerid = TriggerDefs::TriggerId::noneTId;
@@ -167,6 +169,8 @@ class CaloTriggerEmulator : public SubsysReco
   LL1Out *m_ll1out_pair{nullptr};
 
   LL1Out *m_ll1out_jet{nullptr};
+
+  TriggerTile *m_tiles_emcal{nullptr};
 
   TriggerPrimitiveContainer *m_primitives_photon{nullptr};
 
@@ -200,6 +204,8 @@ class CaloTriggerEmulator : public SubsysReco
   std::map<unsigned int, TH1 *> h_hcalout_lut{};
 
   CDBTTree *cdbttree_adcmask{nullptr};
+  bool m_use_hotMap{false};
+  CDBTTree *cdbttree_hotMap{nullptr};
   CDBHistos *cdbttree_emcal{nullptr};
   CDBHistos *cdbttree_hcalin{nullptr};
   CDBHistos *cdbttree_hcalout{nullptr};
@@ -236,8 +242,10 @@ class CaloTriggerEmulator : public SubsysReco
   int m_packet_high_hcalin = 7008;
   int m_packet_low_emcal = 6001;
   int m_packet_high_emcal = 6128;
+  bool m_PacketNodesFlag{false};
 
   std::string m_fieldname{""};
+  std::string m_fieldname_hotMap{""};
 
   std::vector<unsigned int> m_masks_fiber{};
   std::vector<unsigned int> m_masks_channel{};

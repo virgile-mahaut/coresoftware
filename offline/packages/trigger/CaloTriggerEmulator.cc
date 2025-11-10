@@ -3,6 +3,7 @@
 #include "LL1Outv1.h"
 #include "TriggerPrimitiveContainerv1.h"
 #include "TriggerPrimitivev1.h"
+#include "TriggerTile.h"
 
 #include <calobase/TowerInfo.h>
 #include <calobase/TowerInfoContainer.h>
@@ -38,6 +39,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <numeric>  // for std:: XXX
 #include <string>
 #include <utility>
 
@@ -270,8 +272,7 @@ int CaloTriggerEmulator::Init(PHCompositeNode * /*topNode*/)
 // at the beginning of the run
 int CaloTriggerEmulator::InitRun(PHCompositeNode *topNode)
 {
-  // Get the detectors that are used for a given trigger.
-
+  // Get the detectors that are used for a given trigger
   if (m_triggerid == TriggerDefs::TriggerId::jetTId)
   {
     if (Verbosity() >= 2)
@@ -413,7 +414,9 @@ int CaloTriggerEmulator::Download_Calibrations()
 {
   if (m_do_emcal)
   {
+    // Permanently dead IB
     std::string calibName = "cemc_adcskipmask";
+    m_fieldname = "adcskipmask";
 
     std::string calibdir = CDBInterface::instance()->getUrl(calibName);
     if (calibdir.empty())
@@ -422,6 +425,21 @@ int CaloTriggerEmulator::Download_Calibrations()
       exit(1);
     }
     cdbttree_adcmask = new CDBTTree(calibdir);
+
+    // Optionally ask bad towers in the emulator (of course not implemented in reality)
+    if (m_use_hotMap)
+    {
+      m_fieldname_hotMap = "status";
+      std::string calibName_hotMap = "CEMC_BadTowerMap";
+
+      calibdir = CDBInterface::instance()->getUrl(calibName_hotMap);
+      if (calibdir.empty())
+      {
+        std::cout << PHWHERE << "Hot map mask not found in CDB, not even in the default... " << std::endl;
+        exit(1);
+      }
+      cdbttree_hotMap = new CDBTTree(calibdir);
+    }
   }
   if (!m_optmask_file.empty())
   {
@@ -527,16 +545,16 @@ int CaloTriggerEmulator::Download_Calibrations()
 // process event procedure
 int CaloTriggerEmulator::process_event(PHCompositeNode *topNode)
 {
-  if (Verbosity() >= 1)
+  if (m_nevent % 1000 == 0)
   {
     std::cout << __FUNCTION__ << ": event " << m_nevent << std::endl;
   }
 
-  // Get all nodes needed fo
+  // Get all nodes needed
   GetNodes(topNode);
 
   // process waveforms from the waveform container into primitives
-  if (process_waveforms())
+  if (process_waveforms(topNode))
   {
     return Fun4AllReturnCodes::EVENT_OK;
   }
@@ -546,6 +564,7 @@ int CaloTriggerEmulator::process_event(PHCompositeNode *topNode)
     std::cout << __FILE__ << __FUNCTION__ << __LINE__ << "::"
               << "done with waveforms" << std::endl;
   }
+
   // process all the primitives into sums.
   process_primitives();
 
@@ -565,6 +584,7 @@ int CaloTriggerEmulator::process_event(PHCompositeNode *topNode)
 
   if (Verbosity() >= 2)
   {
+    std::cout << "Identification after emulator:" << std::endl;
     identify();
   }
 
@@ -581,14 +601,21 @@ int CaloTriggerEmulator::ResetEvent(PHCompositeNode * /*topNode*/)
 
   return 0;
 }
-int CaloTriggerEmulator::process_offline()
+int CaloTriggerEmulator::process_offline(PHCompositeNode *topNode)
 {
   int sample_start = 1;
   int sample_end = m_nsamples;
+
   if (m_trig_sample > 0)
   {
     sample_start = m_trig_sample;
     sample_end = m_trig_sample + 1;
+  }
+
+  std::vector<unsigned int> v_peak_sub_ped_zero;
+  for (int i = sample_start; i < sample_end; i++)
+  {
+    v_peak_sub_ped_zero.push_back(0);
   }
 
   if (m_do_emcal)
@@ -598,91 +625,143 @@ int CaloTriggerEmulator::process_offline()
       std::cout << __FILE__ << "::" << __FUNCTION__ << ":: emcal" << std::endl;
     }
 
-    if (!m_emcal_packets)
+    if (!m_emcal_packets && !m_PacketNodesFlag)
     {
-      return Fun4AllReturnCodes::ABORTRUN;
+      // In newer DST, CaloPacketContainer CEMCPackets no longer present
+      // Individual CaloPacket nodes (6001 -> 6128) are used instead
+      for (int pid = m_packet_low_emcal; pid <= m_packet_high_emcal; pid++)
+      {
+        if (findNode::getClass<CaloPacket>(topNode, std::to_string(pid)))
+        {
+          m_PacketNodesFlag = true;
+          break;
+        }
+      }
+      if (!m_PacketNodesFlag)
+      {
+        return Fun4AllReturnCodes::ABORTRUN;
+      }
     }
     unsigned int iwave = 0;
 
     for (int pid = m_packet_low_emcal; pid <= m_packet_high_emcal; pid++)
     {
-      CaloPacket *packet = m_emcal_packets->getPacketbyId(pid);
-      if (packet)
+      CaloPacket *packet = nullptr;
+      if (m_PacketNodesFlag)
       {
-        int nchannels = packet->iValue(0, "CHANNELS");
-        unsigned int adc_skip_mask = 0;
+        packet = findNode::getClass<CaloPacket>(topNode, std::to_string(pid));
+      }
+      else
+      {
+        packet = m_emcal_packets->getPacketbyId(pid);
+      }
 
-        adc_skip_mask = cdbttree_adcmask->GetIntValue(pid, m_fieldname);
+      // Global channel index to TowerInfoDefs key
+      // Essential to retrieve user-friendly eta/phi indices
+      unsigned int key = 0;
 
-        for (int channel = 0; channel < nchannels; channel++)
+      if (!packet)
+      {
+        // if the packet is not available, fill with zeros.
+        // Rare situation
+        std::cout << "Missing packet " << pid << std::endl;
+        for (int channel = 0; channel < 192; channel++)
         {
-          if (channel % 64 == 0)
-          {
-            unsigned int adcboard = (unsigned int) channel / 64;
-            if ((adc_skip_mask >> adcboard) & 0x1U)
-            {
-              for (int iskip = 0; iskip < 64; iskip++)
-              {
-                std::vector<unsigned int> v_peak_sub_ped;
-                for (int i = sample_start; i < sample_end; i++)
-                {
-                  v_peak_sub_ped.push_back(0);
-                }
-                unsigned int key = TowerInfoDefs::encode_emcal(iwave);
-                m_peak_sub_ped_emcal[key] = v_peak_sub_ped;
-                iwave++;
-              }
-            }
-          }
-          std::vector<unsigned int> v_peak_sub_ped;
-          if (packet->iValue(channel, "SUPPRESSED"))
-          {
-            for (int i = sample_start; i < sample_end; i++)
-            {
-              v_peak_sub_ped.push_back(0);
-            }
-          }
-          else
-          {
-            for (int i = sample_start; i < sample_end; i++)
-            {
-              int16_t maxim = (packet->iValue(i, channel) > packet->iValue(i + 1, channel) ? packet->iValue(i, channel) : packet->iValue(i + 1, channel));
-              maxim = (maxim > packet->iValue(i + 2, channel) ? maxim : packet->iValue(i + 2, channel));
-              uint16_t sam = 0;
-              if (i >= m_trig_sub_delay)
-              {
-                sam = i - m_trig_sub_delay;
-              }
-              else
-              {
-                sam = 0;
-              }
-              unsigned int sub = 0;
-              if (maxim > packet->iValue(sam, channel))
-              {
-                sub = (((uint16_t) (maxim - packet->iValue(sam, channel))) & 0x3fffU);
-              }
-
-              v_peak_sub_ped.push_back(sub);
-            }
-          }
-          unsigned int key = TowerInfoDefs::encode_emcal(iwave);
-          m_peak_sub_ped_emcal[key] = v_peak_sub_ped;
+          key = TowerInfoDefs::encode_emcal(iwave);
+          m_peak_sub_ped_emcal[key] = v_peak_sub_ped_zero;
           iwave++;
         }
-        if (nchannels < 192 && !(adc_skip_mask < 4))
+        continue;
+      }
+
+      // Skipped IB, should be constant in all events
+      unsigned int adc_skip_mask = 0;
+      int nchannels = packet->iValue(0, "CHANNELS");
+
+      // Empty packet
+      // The recorded channel contains no channels
+      // More common, mostly explains the difference in event number btw
+      // DST_TRIGGERED_EVENT and DST_CALOFITTING
+      // Also see CaloPacketSkimmer
+      if (nchannels == 0)
+      {
+        for (int channel = 0; channel < 192; channel++)
         {
-          for (int iskip = 0; iskip < 192 - nchannels; iskip++)
+          key = TowerInfoDefs::encode_emcal(iwave);
+          m_peak_sub_ped_emcal[key] = v_peak_sub_ped_zero;
+          iwave++;
+        }
+        continue;
+      }
+
+      adc_skip_mask = cdbttree_adcmask->GetIntValue(pid, m_fieldname);
+
+      for (int channel = 0; channel < nchannels; channel++)
+      {
+        // Skip maxked IB
+        if (channel % 64 == 0)
+        {
+          unsigned int adcboard = (unsigned int) channel / 64;
+          if ((adc_skip_mask >> adcboard) & 0x1U)
           {
-            std::vector<unsigned int> v_peak_sub_ped;
-            for (int i = sample_start; i < sample_end; i++)
+            for (int iskip = 0; iskip < 64; iskip++)
             {
-              v_peak_sub_ped.push_back(0);
+              key = TowerInfoDefs::encode_emcal(iwave);
+              m_peak_sub_ped_emcal[key] = v_peak_sub_ped_zero;
+              iwave++;
             }
-            unsigned int key = TowerInfoDefs::encode_emcal(iwave);
-            m_peak_sub_ped_emcal[key] = v_peak_sub_ped;
-            iwave++;
           }
+        }
+
+        std::vector<unsigned int> v_peak_sub_ped;
+        key = TowerInfoDefs::encode_emcal(iwave);
+
+        bool ZS_cond = packet->iValue(channel, "SUPPRESSED");
+        bool hot_cond = (cdbttree_hotMap != nullptr ? cdbttree_hotMap->GetIntValue(key, m_fieldname_hotMap) : false);
+        if (ZS_cond || hot_cond)
+        {
+          // Skip ZS towers (and optionally bad towers from hot tower map)
+          v_peak_sub_ped = v_peak_sub_ped_zero;
+        }
+        else
+        {
+          // Compute peak - pedestal from the Calo Packets
+          for (int i = sample_start; i < sample_end; i++)
+          {
+            int16_t maxim = (packet->iValue(i, channel) > packet->iValue(i + 1, channel) ? packet->iValue(i, channel) : packet->iValue(i + 1, channel));
+            maxim = (maxim > packet->iValue(i + 2, channel) ? maxim : packet->iValue(i + 2, channel));
+            uint16_t sam = 0;
+            if (i >= m_trig_sub_delay)
+            {
+              sam = i - m_trig_sub_delay;
+            }
+            else
+            {
+              sam = 0;
+            }
+
+            unsigned int sub = 0;
+            if (maxim > packet->iValue(sam, channel))
+            {
+              sub = (((uint16_t) (maxim - packet->iValue(sam, channel))) & 0x3fffU);
+            }
+
+            v_peak_sub_ped.push_back(sub);
+          }
+        }
+        key = TowerInfoDefs::encode_emcal(iwave);
+        m_peak_sub_ped_emcal[key] = v_peak_sub_ped;
+        iwave++;
+      }
+
+      // Fill missing channels with zero
+      if (nchannels < 192 && !(adc_skip_mask < 4))
+      {
+        for (int iskip = 0; iskip < 192 - nchannels; iskip++)
+        {
+          key = TowerInfoDefs::encode_emcal(iwave);
+          m_peak_sub_ped_emcal[key] = v_peak_sub_ped_zero;
+          iwave++;
         }
       }
     }
@@ -809,7 +888,7 @@ int CaloTriggerEmulator::process_offline()
   }
   return Fun4AllReturnCodes::EVENT_OK;
 }
-int CaloTriggerEmulator::process_waveforms()
+int CaloTriggerEmulator::process_waveforms(PHCompositeNode *topNode)
 {
   if (!m_isdata)
   {
@@ -818,7 +897,7 @@ int CaloTriggerEmulator::process_waveforms()
 
   if (m_useoffline)
   {
-    return process_offline();
+    return process_offline(topNode);
   }
 
   if (m_event == nullptr)
@@ -846,6 +925,7 @@ int CaloTriggerEmulator::process_waveforms()
     sample_end = m_trig_sample + 1;
   }
 
+  // If packets are stored in the PRDF node
   if (m_do_emcal)
   {
     if (Verbosity())
@@ -1068,13 +1148,15 @@ int CaloTriggerEmulator::process_sim()
     {
       return Fun4AllReturnCodes::EVENT_OK;
     }
-    // for each waveform, clauclate the peak - pedestal given the sub-delay setting
+    // for each waveform, calculate the peak - pedestal given the sub-delay setting
     for (unsigned int iwave = 0; iwave < (unsigned int) m_waveforms_emcal->size(); iwave++)
     {
       std::vector<unsigned int> v_peak_sub_ped;
       TowerInfo *tower = m_waveforms_emcal->get_tower_at_channel(iwave);
       unsigned int key = TowerInfoDefs::encode_emcal(iwave);
-      if (tower->get_isZS())
+      bool ZS_cond = tower->get_isZS();
+      bool hot_cond = (cdbttree_hotMap != nullptr ? cdbttree_hotMap->GetIntValue(key, m_fieldname_hotMap) : false);
+      if (ZS_cond || hot_cond)
       {
         for (int i = sample_start; i < sample_end; i++)
         {
@@ -1274,7 +1356,7 @@ int CaloTriggerEmulator::process_primitives()
         // get sum key
         TriggerDefs::TriggerSumKey sumkey = TriggerDefs::getTriggerSumKey(TriggerDefs::GetTriggerId("NONE"), TriggerDefs::GetDetectorId("EMCAL"), TriggerDefs::GetPrimitiveId("EMCAL"), ip, isum);
 
-        // calculate sums for all samples, hense the vector.
+        // calculate sums for all samples, hence the vector.
         std::vector<unsigned int> *t_sum = primitive->get_sum_at_key(sumkey);
         t_sum->clear();
 
@@ -1290,7 +1372,6 @@ int CaloTriggerEmulator::process_primitives()
           {
             for (int j = 0; j < 4; j++)
             {
-              // unsigned int iwave = 64*ip + isum*4 + j;
               unsigned int key = TriggerDefs::GetTowerInfoKey(TriggerDefs::GetDetectorId("EMCAL"), ip, isum, j);
               unsigned int lut_input = (m_peak_sub_ped_emcal[key].at(is) >> 4U) & 0x3ffU;
               if (m_default_lut_emcal)
@@ -1314,7 +1395,6 @@ int CaloTriggerEmulator::process_primitives()
           {
             std::cout << __FILE__ << "::" << __FUNCTION__ << ":: Processing primitives:: adding" << std::endl;
           }
-
           t_sum->push_back(sum);
         }
       }
@@ -1542,6 +1622,7 @@ int CaloTriggerEmulator::process_organizer()
       }
     }
   }
+  if (m_do_hcalin && m_do_hcalout)
   {
     if (Verbosity())
     {
@@ -1819,6 +1900,13 @@ int CaloTriggerEmulator::process_trigger()
         TriggerDefs::TriggerSumKey sumk = (*iter_sum).first;
         for (int is = 0; is < nsample; is++)
         {
+          // Store all TriggerTile objects for which the tile ADC energy is above 2
+          if (t_sum->at(is) > 1)
+          {
+            unsigned short sum_phi = static_cast<unsigned short>((TriggerDefs::getPrimitivePhiId_from_TriggerSumKey(sumk) * 2) + TriggerDefs::getSumPhiId(sumk));
+            unsigned short sum_eta = static_cast<unsigned short>(TriggerDefs::getSumEtaId(sumk));
+            m_tiles_emcal->AddTile(sum_eta, sum_phi, t_sum->at(is));
+          }
           unsigned short bit = getBits(t_sum->at(is), TriggerDefs::TriggerId::photonTId);
           if (bit)
           {
@@ -2112,6 +2200,9 @@ int CaloTriggerEmulator::process_trigger()
   // 	trig_bits->push_back(bit);
   //     }
 
+  // Sort the tiles in decreasing order of energy
+  m_tiles_emcal->SortTiles();
+
   return Fun4AllReturnCodes::EVENT_OK;
 }
 
@@ -2265,8 +2356,17 @@ void CaloTriggerEmulator::GetNodes(PHCompositeNode *topNode)
         exit(1);
       }
     }
-    m_primitives_emcal = findNode::getClass<TriggerPrimitiveContainer>(topNode, "TRIGGERPRIMITIVES_EMCAL");
 
+    // Minimal info for tiles:
+    // ADC energy, eta index (0->7), phi index (0->11)
+    m_tiles_emcal = findNode::getClass<TriggerTile>(topNode, "TILES_EMCAL");
+    if (!m_tiles_emcal)
+    {
+      std::cout << "No EMCAL tiles found... " << std::endl;
+      exit(1);
+    }
+
+    m_primitives_emcal = findNode::getClass<TriggerPrimitiveContainer>(topNode, "TRIGGERPRIMITIVES_EMCAL");
     if (!m_primitives_emcal)
     {
       std::cout << "No EMCAL Primitives found... " << std::endl;
@@ -2363,7 +2463,18 @@ void CaloTriggerEmulator::CreateNodes(PHCompositeNode *topNode)
   }
   if (m_do_emcal)
   {
-    std::string ll1_nodename = "TRIGGERPRIMITIVES_EMCAL";
+    std::string ll1_nodename = "TILES_EMCAL";
+    TriggerTile *ll1out_tile = findNode::getClass<TriggerTile>(ll1Node, ll1_nodename);
+    if (!ll1out_tile)
+    {
+      std::cout << "Create TILES_EMCAL" << std::endl;
+      ll1out_tile = new TriggerTile();
+      std::cout << "ll1out_tile = " << ll1out_tile << std::endl;
+      PHIODataNode<PHObject> *LL1OutNode = new PHIODataNode<PHObject>(ll1out_tile, ll1_nodename, "PHObject");
+      ll1Node->addNode(LL1OutNode);
+    }
+
+    ll1_nodename = "TRIGGERPRIMITIVES_EMCAL";
     TriggerPrimitiveContainer *ll1out_d1 = findNode::getClass<TriggerPrimitiveContainer>(ll1Node, ll1_nodename);
     if (!ll1out_d1)
     {

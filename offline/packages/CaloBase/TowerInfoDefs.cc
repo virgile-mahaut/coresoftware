@@ -68,9 +68,9 @@ unsigned int TowerInfoDefs::encode_emcal(const unsigned int towerIndex)
     etabinoffset[3] = 72;
     ifirst = 0;
   }
-  const int channels_per_sector = 64;
-  const int supersector = 64 * 12;
-  const int nchannelsperpacket = 64 * 3;
+  const int channels_per_sector = 64;     // I guess sector refers to Interface Board (IB) in this context (region of 8 x 8 towers)
+  const int supersector = 64 * 12;        // i.e. 12 IBs, 4 packets, 2 sectors (span 8 bins in phi and all bins in eta)
+  const int nchannelsperpacket = 64 * 3;  // 1 packet contains 3 IB
   const int maxphibin = 7;
   const int maxetabin = 23;
   int supersectornumber = towerIndex / supersector;
@@ -118,15 +118,16 @@ unsigned int TowerInfoDefs::decode_emcal(const unsigned int tower_key)
   unsigned int etabin = tower_key >> 16U;
   unsigned int phibin = tower_key - (etabin << 16U);
   int packet = etabinmap[(int) etabin / 24];
-  int localetabin = etabin - etabinoffset[packet];
+  int localetabin = etabin - etabinoffset[packet];  // 0 <= localeta < 24
   int localphibin = phibin % 8;
   int supersectornumber = phibin / 8;
   int ib = 0;
-  if (packet == 0 || packet == 1)
+  if (packet == 0 || packet == 1)  // i.e. (24 <= ieta < 48) or (0 <= ieta < 24)
   {
+    // i.e. small localetabin means we are closer to the center
     localetabin = maxetabin - localetabin;
   }
-  ib = localetabin / 8;
+  ib = localetabin / 8;  // 0, 1, 2 from central to forward
   unsigned int index = 0;
   if (packet == 0 || packet == 1)
   {
